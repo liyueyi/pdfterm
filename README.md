@@ -15,10 +15,10 @@ The current page is kept when the file reloads. Omit the path, or press `f`, to 
 
 Run directly in the terminal; tmux graphics passthrough is not supported.
 
-## Install
+## Install (for image support)
 
 ```console
-cargo install --locked --git https://github.com/jrf/pdfterm.git
+cargo install --locked --git https://github.com/liyueyi/pdfterm.git
 ```
 
 ## Run
