@@ -8,7 +8,7 @@ use clap::Parser;
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Cli {
-    /// PDF file to open. Omit to open the file picker.
+    /// PDF or image file (PNG/JPEG) to open. Omit to open the file picker.
     path: Option<PathBuf>,
 
     /// Path to libpdfium.dylib, libpdfium.so, or pdfium.dll.

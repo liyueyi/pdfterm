@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, select_biased, unbounded};
 use pdfium_render::prelude::{
-    PdfAction, PdfBookmark, PdfDestination, PdfDestinationViewSettings, PdfDocument, PdfLink,
-    PdfMatrix, PdfPage, PdfPageObject, PdfPageObjectCommon, PdfPageObjectsCommon, PdfPageText,
-    PdfPageTextChar, PdfPageTextChars, PdfPageTextRenderMode, PdfPoints, PdfRect, PdfRenderConfig,
-    Pdfium, PdfiumError,
+    PdfAction, PdfBitmap, PdfBitmapFormat, PdfBookmark, PdfDestination, PdfDestinationViewSettings,
+    PdfDocument, PdfLink, PdfMatrix, PdfMatrixValue, PdfPage, PdfPageImageObject, PdfPageObject,
+    PdfPageObjectCommon, PdfPageObjectsCommon, PdfPagePaperSize, PdfPageText, PdfPageTextChar,
+    PdfPageTextChars, PdfPageTextRenderMode, PdfPoints, PdfRect, PdfRenderConfig, Pdfium,
+    PdfiumError,
 };
 
 use crate::synctex::{
@@ -880,9 +881,7 @@ fn open_pdf_document<'a>(
         }
     };
     let revision = DocumentRevision::read(path).map_err(map_rev)?;
-    let document = pdfium
-        .load_pdf_from_file(path, None)
-        .map_err(|error| wrap(error.to_string()))?;
+    let document = load_document(pdfium, path).map_err(wrap)?;
     let pages = u32::try_from(document.pages().len())
         .map_err(|_| "PDFium returned a negative page count".to_string())?;
     if pages == 0 {
@@ -891,6 +890,135 @@ fn open_pdf_document<'a>(
     let outline = extract_outline(&document);
     revision.check(path).map_err(map_rev)?;
     Ok((document, revision, pages, outline))
+}
+
+/// Files the viewer opens: PDFs plus the standalone image formats wrapped by
+/// [`open_image_document`].
+pub(crate) fn is_supported_document(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+        || is_image_file(path)
+}
+
+fn is_image_file(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("png")
+            || extension.eq_ignore_ascii_case("jpg")
+            || extension.eq_ignore_ascii_case("jpeg")
+    })
+}
+
+fn load_document<'a>(pdfium: &'a Pdfium, path: &Path) -> Result<PdfDocument<'a>, String> {
+    if is_image_file(path) {
+        return open_image_document(pdfium, path);
+    }
+    pdfium
+        .load_pdf_from_file(path, None)
+        .map_err(|error| error.to_string())
+}
+
+/// Wraps a standalone image file in a single-page PDF, so rendering, zooming,
+/// fitting, and reloads work unchanged for images.
+fn open_image_document<'a>(pdfium: &'a Pdfium, path: &Path) -> Result<PdfDocument<'a>, String> {
+    let mut document = pdfium.create_new_pdf().map_err(|error| error.to_string())?;
+    let is_jpeg = path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg")
+    });
+    let mut object = if is_jpeg {
+        PdfPageImageObject::new_from_jpeg_file(&document, path)
+            .map_err(|error| error.to_string())?
+    } else {
+        let (width, height, mut bgra) = decode_png(path)?;
+        let width = i32::try_from(width).map_err(|_| format!("{} is too wide", path.display()))?;
+        let height =
+            i32::try_from(height).map_err(|_| format!("{} is too tall", path.display()))?;
+        let mut object = PdfPageImageObject::new(&document).map_err(|error| error.to_string())?;
+        let bitmap = PdfBitmap::from_bytes(width, height, PdfBitmapFormat::BGRA, &mut bgra[..])
+            .map_err(|error| error.to_string())?;
+        object
+            .set_bitmap(&bitmap)
+            .map_err(|error| error.to_string())?;
+        object
+    };
+    let width = object.width().map_err(|error| error.to_string())?;
+    let height = object.height().map_err(|error| error.to_string())?;
+    if width == 0 || height == 0 {
+        return Err(format!("{} has no pixels", path.display()));
+    }
+    let mut page = document
+        .pages_mut()
+        .create_page_at_end(PdfPagePaperSize::Custom(
+            PdfPoints::new(width as f32),
+            PdfPoints::new(height as f32),
+        ))
+        .map_err(|error| error.to_string())?;
+    // New image objects cover one point; the page is sized to the image, so
+    // one unit of scale per pixel fills it exactly.
+    object
+        .scale(width as PdfMatrixValue, height as PdfMatrixValue)
+        .map_err(|error| error.to_string())?;
+    page.objects_mut()
+        .add_image_object(object)
+        .map_err(|error| error.to_string())?;
+    Ok(document)
+}
+
+/// Decodes a PNG file into the BGRA pixel data [`PdfBitmap::from_bytes`] takes.
+fn decode_png(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    // EXPAND maps palettes, sub-byte grayscale, and transparency to 8-bit
+    // RGB(A); STRIP_16 reduces 16-bit samples to 8 bits.
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(|error| error.to_string())?;
+    let output_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| format!("{} has no PNG frame", path.display()))?;
+    let mut buffer = vec![0; output_size];
+    let info = reader
+        .next_frame(&mut buffer)
+        .map_err(|error| error.to_string())?;
+    let mut bgra = Vec::with_capacity(info.width as usize * info.height as usize * 4);
+    match info.color_type {
+        png::ColorType::Grayscale => {
+            bgra.extend(buffer.iter().flat_map(|&g| [g, g, g, u8::MAX]));
+        }
+        png::ColorType::GrayscaleAlpha => {
+            bgra.extend(
+                buffer
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .flat_map(|px| [px[0], px[0], px[0], px[1]]),
+            );
+        }
+        png::ColorType::Rgb => {
+            bgra.extend(
+                buffer
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .flat_map(|px| [px[2], px[1], px[0], u8::MAX]),
+            );
+        }
+        png::ColorType::Rgba => {
+            bgra.extend(
+                buffer
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|px| [px[2], px[1], px[0], px[3]]),
+            );
+        }
+        // EXPAND has already replaced indexed color by this point.
+        png::ColorType::Indexed => {
+            return Err(format!(
+                "{} uses an unsupported PNG color type",
+                path.display()
+            ));
+        }
+    }
+    Ok((info.width, info.height, bgra))
 }
 
 fn run_worker(
@@ -7859,5 +7987,125 @@ mod tests {
         let rendered = render(accent, false);
         assert_ne!(rendered.render_elapsed, std::time::Duration::ZERO);
         assert_eq!(rendered.compressed_rgb, prefetched.compressed_rgb);
+    }
+
+    fn decompress_frame_rgb(frame: &super::Frame) -> Vec<u8> {
+        use std::io::Read;
+        let mut rgb = Vec::new();
+        flate2::read::ZlibDecoder::new(frame.compressed_rgb.as_slice())
+            .read_to_end(&mut rgb)
+            .unwrap();
+        assert_eq!(rgb.len(), (frame.width * frame.height * 3) as usize);
+        rgb
+    }
+
+    fn image_frame(
+        path: std::path::PathBuf,
+        width: u16,
+        height: u16,
+    ) -> (u32, u32, f32, f32, Vec<u8>) {
+        let worker = super::RenderWorker::spawn(1, path, None);
+        let (pages, outline, _revision) = worker.wait_until_ready().unwrap();
+        assert_eq!(pages, 1);
+        assert!(outline.is_empty());
+        worker.begin_generation(1);
+        worker
+            .render(super::RenderRequest {
+                key: super::RenderKey {
+                    document_id: 1,
+                    page: 0,
+                    width,
+                    height,
+                    zoom: 100,
+                    fit: super::FitMode::Page,
+                    invert: false,
+                    dark_mode_style: NEUTRAL_DARK_MODE,
+                    search_request_id: 0,
+                    search_highlight: [255, 255, 0],
+                    link_mode: false,
+                    link_highlight: [80, 160, 255],
+                    selected_link_ordinal: None,
+                },
+                generation: 1,
+            })
+            .unwrap();
+        let frame = coordinate_frame(&worker);
+        let rgb = decompress_frame_rgb(&frame);
+        (
+            frame.width,
+            frame.height,
+            frame.page_width_pt,
+            frame.page_height_pt,
+            rgb,
+        )
+    }
+
+    #[test]
+    fn supported_documents_cover_pdfs_and_standalone_images() {
+        let base = std::path::Path::new("/synth");
+        for (name, expected) in [
+            ("doc.pdf", true),
+            ("doc.PDF", true),
+            ("shot.png", true),
+            ("shot.PNG", true),
+            ("photo.jpg", true),
+            ("photo.JPEG", true),
+            ("photo.jpeg", true),
+            ("notes.txt", false),
+            ("anim.gif", false),
+            ("image.webp", false),
+            ("noext", false),
+        ] {
+            assert_eq!(
+                super::is_supported_document(&base.join(name)),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_document_renders_png_as_a_single_page() {
+        let _native = super::pdfium_test_lock();
+        let file = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
+        {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 8, 6);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&[255u8, 0, 0, 255].repeat(8 * 6))
+                    .unwrap();
+            }
+            std::fs::write(file.path(), &bytes).unwrap();
+        }
+        let (width, height, page_width, page_height, rgb) =
+            image_frame(file.path().to_path_buf(), 32, 24);
+        assert_eq!((width, height), (32, 24));
+        assert_eq!((page_width, page_height), (8.0, 6.0));
+        for pixel in rgb.as_chunks::<3>().0 {
+            assert!(
+                pixel[0] >= 250 && pixel[1] <= 5 && pixel[2] <= 5,
+                "{pixel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_document_renders_jpeg_as_a_single_page() {
+        let _native = super::pdfium_test_lock();
+        let jpeg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/red.jpg");
+        let (width, height, page_width, page_height, rgb) = image_frame(jpeg, 32, 24);
+        assert_eq!((width, height), (32, 24));
+        assert_eq!((page_width, page_height), (8.0, 6.0));
+        for pixel in rgb.as_chunks::<3>().0 {
+            assert!(
+                (i16::from(pixel[0]) - 255).abs() <= 24 && pixel[1] <= 24 && pixel[2] <= 24,
+                "{pixel:?}"
+            );
+        }
     }
 }

@@ -177,7 +177,7 @@ impl BrowserState {
                     is_dir: true,
                     is_recent: false,
                 });
-            } else if is_pdf(&entry.path()) {
+            } else if crate::pdf::is_supported_document(&entry.path()) {
                 files.push(BrowserEntry {
                     name,
                     path: entry.path(),
@@ -210,7 +210,7 @@ impl BrowserState {
         );
         let mut recent_entries = Vec::new();
         for path in &self.recents {
-            if !path.is_file() || !is_pdf(path) {
+            if !path.is_file() || !crate::pdf::is_supported_document(path) {
                 continue;
             }
             if let Some(position) = self.entries.iter().position(|entry| &entry.path == path) {
@@ -289,7 +289,7 @@ impl BrowserState {
                     .filter(|entry| {
                         !entry.file_name().to_string_lossy().starts_with('.')
                             && entry.file_type().is_ok_and(|ft| !ft.is_dir())
-                            && is_pdf(&entry.path())
+                            && crate::pdf::is_supported_document(&entry.path())
                     })
                     .take(MAX_RECURSIVE_PDFS)
                 {
@@ -325,7 +325,8 @@ impl BrowserState {
                 if cancelled.load(Ordering::Relaxed) {
                     return;
                 }
-                if !path.is_file() || !is_pdf(&path) || !seen.insert(key) {
+                if !path.is_file() || !crate::pdf::is_supported_document(&path) || !seen.insert(key)
+                {
                     continue;
                 }
                 let name = path
@@ -597,7 +598,7 @@ fn collect_pdf_files(root: &Path, cancelled: &AtomicBool) -> Vec<(String, PathBu
                 .take_while(|_| !cancelled.load(Ordering::Relaxed))
                 .filter(|relative| !relative.is_empty())
                 .map(|relative| Path::new(OsStr::from_bytes(relative)))
-                .filter(|relative| is_pdf(relative))
+                .filter(|relative| crate::pdf::is_supported_document(relative))
                 .filter(|relative| relative.components().count() <= MAX_RECURSIVE_DEPTH + 1)
                 .take(MAX_RECURSIVE_PDFS)
                 .map(|relative| (relative.to_string_lossy().into_owned(), root.join(relative)))
@@ -657,7 +658,7 @@ fn collect_pdf_files_recursive(
                 if current_depth < MAX_RECURSIVE_DEPTH {
                     subdirs.push(path);
                 }
-            } else if is_pdf(&path) {
+            } else if crate::pdf::is_supported_document(&path) {
                 let relative = path.strip_prefix(root).unwrap_or(&path);
                 files.push((relative.to_string_lossy().into_owned(), path));
             }
@@ -684,11 +685,6 @@ fn bounded_dir_entries(
             .take(MAX_RECURSIVE_VISITED.saturating_sub(visited))
             .collect(),
     )
-}
-
-fn is_pdf(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
 }
 
 #[cfg(test)]
@@ -838,10 +834,12 @@ mod tests {
     }
 
     #[test]
-    fn browser_lists_directories_and_pdf_files_only() {
+    fn browser_lists_directories_and_supported_documents_only() {
         let directory = tempfile::tempdir().expect("temporary directory");
         fs::create_dir(directory.path().join("docs")).expect("directory");
         fs::write(directory.path().join("one.pdf"), b"synthetic").expect("pdf");
+        fs::write(directory.path().join("shot.png"), b"synthetic").expect("png");
+        fs::write(directory.path().join("photo.JPG"), b"synthetic").expect("jpeg");
         fs::write(directory.path().join("notes.txt"), b"synthetic").expect("text file");
 
         let browser = BrowserState::new(directory.path().to_path_buf());
@@ -853,6 +851,8 @@ mod tests {
 
         assert!(names.contains(&"docs/"));
         assert!(names.contains(&"one.pdf"));
+        assert!(names.contains(&"shot.png"));
+        assert!(names.contains(&"photo.JPG"));
         assert!(!names.contains(&"notes.txt"));
     }
 
